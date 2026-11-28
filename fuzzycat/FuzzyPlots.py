@@ -193,6 +193,13 @@ def plotFuzzyLabelsOnX(fc, X, membersOnly = False, figsize = (8, 8), markerSize 
         colours += stability*membershipArr[:, np.newaxis]*colsArr[i%10]
     if not membersOnly: colours[:, -1] = 1
 
+    # Clamp small floating-point out-of-bounds RGBA values (from PR #10)
+    tol = 1e-8
+    outOfRange = (colours < -tol) | (colours > 1.0 + tol)
+    if np.any(outOfRange):
+        raise ValueError("Computed RGBA colour values exceed [0, 1] beyond floating-point tolerance.")
+    colours = np.clip(colours, 0.0, 1.0)
+
     # Plot the data points
     ax.scatter(*X.T, s = markerSize, facecolor = colours, edgecolor = 'none', zorder = 1)
 
