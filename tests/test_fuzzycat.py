@@ -74,7 +74,9 @@ def test_fuzzycat():
     del arr1, arr2, clusteringNumbers
 
     # _jaccardIndex_njit()
-    num = fc._jaccardIndex_njit.py_func(np.arange(10), np.arange(5, 20), 20)
+    counts_c1 = np.zeros(20, dtype = np.bool_)
+    counts_c1[:10] = True
+    num = fc._jaccardIndex_njit.py_func(10, np.arange(5, 20), counts_c1)
 
     # _weightedJaccardIndex_njit()
     num = fc._weightedJaccardIndex_njit.py_func(np.random.uniform(0, 1, 10), np.random.uniform(0, 1, 10))

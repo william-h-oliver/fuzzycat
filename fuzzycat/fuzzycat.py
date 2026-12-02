@@ -167,25 +167,38 @@ class FuzzyCat:
 
         self.verbose = verbose
 
-    def _use_sparse_backend(self):
+    def _use_sparse_backend(self, n_clusters = None):
         if self.backend == 'sparse_exact':
             return True
         if self.backend == 'dense':
             return False
-        return self.sparseMemberships or self.nPoints >= 100_000
+        return (
+            self.sparseMemberships
+            or (n_clusters is not None and n_clusters >= 1_000)
+            or self.nPoints >= 100_000
+        )
 
-    def _runSparsePipeline(self, records):
+    def _runSparsePipeline(self, records, cached_pairs = None, cached_edges = None):
         """Execute the exact sparse CSR + Union-Find MST FuzzyCat pipeline."""
         begin = time.perf_counter()
 
-        # Phase 1: Sparse exact similarities
+        # Phase 1: Sparse exact similarities (or reuse cached pairs/edges if provided)
         t0 = time.perf_counter()
         C, active_ids, sizes, sample_numbers, cluster_ids, cluster_names = build_cluster_csr(records)
         self.clusterFileNames = np.array([f"{name}.npy" for name in cluster_names], dtype = str)
         self._sampleNumbers = sample_numbers
-        self._pairs, self._edges = compute_exact_sparse_jaccard_edges(
-            C, sizes, sample_numbers, window_size = self.windowSize, block_size = self.blockSize
-        )
+        if cached_pairs is not None and cached_edges is not None:
+            pos_mask = cached_edges > 0
+            self._pairs = np.asarray(cached_pairs[pos_mask], dtype = np.uint32)
+            self._edges = np.asarray(cached_edges[pos_mask], dtype = np.float32)
+        else:
+            self._pairs, self._edges = compute_exact_sparse_jaccard_edges(
+                C, sizes, sample_numbers, window_size = self.windowSize, block_size = self.blockSize
+            )
+            if self.checkpoint and self.directoryName:
+                np.save(self.directoryName + 'clusterFileNames.npy', self.clusterFileNames)
+                np.save(self.directoryName + 'pairs.npy', self._pairs)
+                np.save(self.directoryName + 'edges.npy', self._edges)
         self._similarityMatrixTime = time.perf_counter() - t0
 
         # Phase 2: Zero-allocation Union-Find MST + parallel early-exit stabilities
@@ -291,13 +304,11 @@ class FuzzyCat:
         self._printFunction(f"Started            | {time.strftime('%Y-%m-%d %H:%M:%S')}", returnLine = False)
         begin = time.perf_counter()
 
-        if self._use_sparse_backend() and not (
-            os.path.exists(self.directoryName + 'clusterFileNames.npy')
-            and os.path.exists(self.directoryName + 'pairs.npy')
-            and os.path.exists(self.directoryName + 'edges.npy')
-        ):
-            cdir = self.directoryName + 'Clusters/'
-            fnames = sorted(fn for fn in os.listdir(cdir) if fn.endswith('.npy'))
+        cdir = self.directoryName + 'Clusters/'
+        fnames = [fn for fn in os.listdir(cdir) if fn.endswith('.npy')]
+        fnames.sort(key = lambda fn: (int(fn.split('_', 1)[0]), fn[:-4].split('_', 1)[1]))
+
+        if self._use_sparse_backend(n_clusters = len(fnames)):
             all_integer = True
             records = []
             for fn in fnames:
@@ -308,8 +319,20 @@ class FuzzyCat:
                 sample_str, cid = fn[:-4].split('_', 1)
                 records.append(ClusterRecord(int(sample_str), cid, arr.astype(np.int64, copy = False)))
             if all_integer:
-                records.sort(key = lambda r: (r.sample_id, r.cluster_id))
-                self._runSparsePipeline(records)
+                cached_pairs = None
+                cached_edges = None
+                if (
+                    os.path.exists(self.directoryName + 'clusterFileNames.npy')
+                    and os.path.exists(self.directoryName + 'pairs.npy')
+                    and os.path.exists(self.directoryName + 'edges.npy')
+                ):
+                    cached_names = np.load(self.directoryName + 'clusterFileNames.npy')
+                    expected_names = np.array([f"{r.sample_id}_{r.cluster_id}.npy" for r in records], dtype = str)
+                    disk_names = np.array(fnames, dtype = str)
+                    if np.array_equal(cached_names, expected_names) or np.array_equal(cached_names, disk_names):
+                        cached_pairs = np.load(self.directoryName + 'pairs.npy')
+                        cached_edges = np.load(self.directoryName + 'edges.npy')
+                self._runSparsePipeline(records, cached_pairs = cached_pairs, cached_edges = cached_edges)
                 if self.verbose > 1:
                     self._printFunction(f"Similarities time  | {100*self._similarityMatrixTime/self._totalTime:.2f}%    ", returnLine = False)
                     self._printFunction(f"Aggregation time   | {100*self._aggregationTime/self._totalTime:.2f}%    ", returnLine = False)
@@ -359,9 +382,13 @@ class FuzzyCat:
             self.lazyLoader = [False for i in range(self.clusterFileNames.size)]
             self.dataTypes = np.zeros(self.clusterFileNames.size, dtype = np.int8)
         else:
-            # Get all cluster files in directory (sorted deterministically by sample number then name)
+            # Allocate helper arrays
+            helpCounter = np.zeros(self.nPoints, dtype = np.bool_)
+            clusterFloating = np.zeros(self.nPoints, dtype = np.float32)
+
+            # Get all cluster files in directory (sorted deterministically by sample number then cluster ID)
             raw_files = [fileName for fileName in os.listdir(self.directoryName + 'Clusters/') if fileName.endswith('.npy')]
-            raw_files.sort(key = lambda fn: (int(fn.split('_', 1)[0]), fn))
+            raw_files.sort(key = lambda fn: (int(fn.split('_', 1)[0]), fn[:-4].split('_', 1)[1]))
             self.clusterFileNames = np.array(raw_files)
             n_clusters = self.clusterFileNames.size
             clusteringNumbers = np.array([np.uint32(fileName.split('_')[0]) for fileName in self.clusterFileNames])
