@@ -15,6 +15,15 @@ import time
 import numpy as np
 from numba import njit
 
+# Local libraries
+from fuzzycat.sparse_backend import (
+    ClusterRecord,
+    aggregate_sparse_njit,
+    build_cluster_csr,
+    compute_exact_sparse_jaccard_edges,
+    extract_sparse_memberships,
+)
+
 class FuzzyCat:
     """A class to represent the FuzzyCat algorithm.
 
@@ -116,7 +125,7 @@ class FuzzyCat:
         `stabilitiesGroups[i]` corresponds to group `i` in `groups`.
     """
 
-    def __init__(self, nSamples, nPoints, directoryName = None, minIntraJaccardIndex = 0.5, maxInterJaccardIndex = 0.5, minStability = 0.5, windowSize = None, checkpoint = False, verbose = 0):
+    def __init__(self, nSamples, nPoints, directoryName = None, minIntraJaccardIndex = 0.5, maxInterJaccardIndex = 0.5, minStability = 0.5, windowSize = None, checkpoint = False, verbose = 0, backend = 'auto', sparseMemberships = False, blockSize = 2048):
         check_directoryName = (isinstance(directoryName, str) and directoryName != "" and os.path.exists(directoryName)) or directoryName is None
         assert check_directoryName, "Parameter 'directoryName' must be a string and must exist!"
         if directoryName is None: directoryName = os.getcwd()
@@ -151,7 +160,132 @@ class FuzzyCat:
         assert check_checkpoint, "Parameter 'checkpoint' must be a boolean!"
         self.checkpoint = checkpoint
 
+        assert backend in ('auto', 'dense', 'sparse_exact'), "Parameter 'backend' must be 'auto', 'dense', or 'sparse_exact'!"
+        self.backend = backend
+        self.sparseMemberships = bool(sparseMemberships)
+        self.blockSize = int(blockSize)
+
         self.verbose = verbose
+
+    def _use_sparse_backend(self, n_clusters = None):
+        if self.backend == 'sparse_exact':
+            return True
+        if self.backend == 'dense':
+            return False
+        return (
+            self.sparseMemberships
+            or (n_clusters is not None and n_clusters >= 1_000)
+            or self.nPoints >= 100_000
+        )
+
+    def _runSparsePipeline(self, records, cached_pairs = None, cached_edges = None):
+        """Execute the exact sparse CSR + Union-Find MST FuzzyCat pipeline."""
+        begin = time.perf_counter()
+
+        # Phase 1: Sparse exact similarities (or reuse cached pairs/edges if provided)
+        t0 = time.perf_counter()
+        C, active_ids, sizes, sample_numbers, cluster_ids, cluster_names = build_cluster_csr(records)
+        self.clusterFileNames = np.array([f"{name}.npy" for name in cluster_names], dtype = str)
+        self._sampleNumbers = sample_numbers
+        if cached_pairs is not None and cached_edges is not None:
+            pos_mask = cached_edges > 0
+            self._pairs = np.asarray(cached_pairs[pos_mask], dtype = np.uint32)
+            self._edges = np.asarray(cached_edges[pos_mask], dtype = np.float32)
+        else:
+            self._pairs, self._edges = compute_exact_sparse_jaccard_edges(
+                C, sizes, sample_numbers, window_size = self.windowSize, block_size = self.blockSize
+            )
+            if self.checkpoint and self.directoryName:
+                np.save(self.directoryName + 'clusterFileNames.npy', self.clusterFileNames)
+                np.save(self.directoryName + 'pairs.npy', self._pairs)
+                np.save(self.directoryName + 'edges.npy', self._edges)
+        self._similarityMatrixTime = time.perf_counter() - t0
+
+        # Phase 2: Zero-allocation Union-Find MST + parallel early-exit stabilities
+        t0 = time.perf_counter()
+        (
+            self.jaccardIndices,
+            self.ordering,
+            groups,
+            intra_g,
+            inter_g,
+            stab_g,
+        ) = aggregate_sparse_njit(self._pairs, self._edges, self._sampleNumbers, self.nSamples)
+        del self._pairs, self._edges
+        if groups.shape[0] > 0:
+            order_keys = np.lexsort((-groups[:, 1].astype(np.int64), groups[:, 0].astype(np.int64)))
+            self.groups = groups[order_keys]
+            self.intraJaccardIndicesGroups = intra_g[order_keys]
+            self.interJaccardIndicesGroups = inter_g[order_keys]
+            self.stabilitiesGroups = stab_g[order_keys]
+        else:
+            self.groups = groups
+            self.intraJaccardIndicesGroups = intra_g
+            self.interJaccardIndicesGroups = inter_g
+            self.stabilitiesGroups = stab_g
+        self._aggregationTime = time.perf_counter() - t0
+
+        # Phase 3: Extract fuzzy clusters & sparse/dense memberships
+        t0 = time.perf_counter()
+        sl = (
+            (self.intraJaccardIndicesGroups >= self.minIntraJaccardIndex)
+            & (self.interJaccardIndicesGroups <= self.maxInterJaccardIndex)
+            & (self.stabilitiesGroups >= self.minStability)
+        )
+        fc = self.groups[sl]
+        intra = self.intraJaccardIndicesGroups[sl]
+        inter = self.interJaccardIndicesGroups[sl]
+        stab = self.stabilitiesGroups[sl]
+        if fc.shape[0] > 0:
+            keep = np.zeros(fc.shape[0], dtype = np.bool_)
+            for cs in np.unique(fc[:, 0]):
+                keep[np.where(fc[:, 0] == cs)[0][-1]] = True
+            for i, fg_i in enumerate(fc):
+                if keep[i]:
+                    keep *= ~np.logical_and(fc[:, 0] > fg_i[0], fc[:, 1] <= fg_i[1])
+            self.fuzzyClusters = fc[keep]
+            self.intraJaccardIndices = intra[keep]
+            self.interJaccardIndices = inter[keep]
+            self.stabilities = stab[keep]
+        else:
+            self.fuzzyClusters = fc
+            self.intraJaccardIndices = intra
+            self.interJaccardIndices = inter
+            self.stabilities = stab
+
+        if self.fuzzyClusters.size:
+            which_fc, sample_weights = self._setupHierarchyInformation_njit(
+                self.ordering, self.fuzzyClusters, self._sampleNumbers, self.nSamples
+            )
+            self.memberships, self.memberships_flat, self.fuzzyHierarchy = extract_sparse_memberships(
+                C,
+                active_ids,
+                sample_numbers,
+                cluster_ids,
+                self.ordering,
+                self.fuzzyClusters,
+                self.stabilities,
+                self.nSamples,
+                self.nPoints,
+                which_fc,
+                sample_weights,
+                sparse_output = self.sparseMemberships,
+            )
+        else:
+            self.memberships, self.memberships_flat, self.fuzzyHierarchy = extract_sparse_memberships(
+                C, active_ids, sample_numbers, cluster_ids, self.ordering, self.fuzzyClusters,
+                self.stabilities, self.nSamples, self.nPoints, np.empty(0, dtype = np.int32),
+                np.empty((0, 0), dtype = np.float64), sparse_output = self.sparseMemberships,
+            )
+        self._extractFuzzyClustersTime = time.perf_counter() - t0
+        self._totalTime = time.perf_counter() - begin
+
+    def runFromRecords(self, records):
+        """Run FuzzyCat directly on in-memory `ClusterRecord` instances (no disk I/O)."""
+        self._printFunction(f"Started            | {time.strftime('%Y-%m-%d %H:%M:%S')}", returnLine = False)
+        self._runSparsePipeline(records)
+        self._printFunction(f"Completed          | {time.strftime('%Y-%m-%d %H:%M:%S')}       ", returnLine = False)
+        return self
 
     def _printFunction(self, message, returnLine = True):
         if self.verbose:
@@ -169,6 +303,42 @@ class FuzzyCat:
         assert os.path.exists(self.directoryName + 'Clusters/'), f"Directory {self.directoryName + 'Clusters/'} does not exist!"
         self._printFunction(f"Started            | {time.strftime('%Y-%m-%d %H:%M:%S')}", returnLine = False)
         begin = time.perf_counter()
+
+        cdir = self.directoryName + 'Clusters/'
+        fnames = [fn for fn in os.listdir(cdir) if fn.endswith('.npy')]
+        fnames.sort(key = lambda fn: (int(fn.split('_', 1)[0]), fn[:-4].split('_', 1)[1]))
+
+        if self._use_sparse_backend(n_clusters = len(fnames)):
+            all_integer = True
+            records = []
+            for fn in fnames:
+                arr = np.load(cdir + fn)
+                if not np.issubdtype(arr.dtype, np.integer):
+                    all_integer = False
+                    break
+                sample_str, cid = fn[:-4].split('_', 1)
+                records.append(ClusterRecord(int(sample_str), cid, arr.astype(np.int64, copy = False)))
+            if all_integer:
+                cached_pairs = None
+                cached_edges = None
+                if (
+                    os.path.exists(self.directoryName + 'clusterFileNames.npy')
+                    and os.path.exists(self.directoryName + 'pairs.npy')
+                    and os.path.exists(self.directoryName + 'edges.npy')
+                ):
+                    cached_names = np.load(self.directoryName + 'clusterFileNames.npy')
+                    expected_names = np.array([f"{r.sample_id}_{r.cluster_id}.npy" for r in records], dtype = str)
+                    disk_names = np.array(fnames, dtype = str)
+                    if np.array_equal(cached_names, expected_names) or np.array_equal(cached_names, disk_names):
+                        cached_pairs = np.load(self.directoryName + 'pairs.npy')
+                        cached_edges = np.load(self.directoryName + 'edges.npy')
+                self._runSparsePipeline(records, cached_pairs = cached_pairs, cached_edges = cached_edges)
+                if self.verbose > 1:
+                    self._printFunction(f"Similarities time  | {100*self._similarityMatrixTime/self._totalTime:.2f}%    ", returnLine = False)
+                    self._printFunction(f"Aggregation time   | {100*self._aggregationTime/self._totalTime:.2f}%    ", returnLine = False)
+                    self._printFunction(f"Extraction time    | {100*self._extractFuzzyClustersTime/self._totalTime:.2f}%    ", returnLine = False)
+                self._printFunction(f"Completed          | {time.strftime('%Y-%m-%d %H:%M:%S')}       ", returnLine = False)
+                return
 
         # Phase 1
         self.computeSimilarities()
@@ -212,12 +382,14 @@ class FuzzyCat:
             self.lazyLoader = [False for i in range(self.clusterFileNames.size)]
             self.dataTypes = np.zeros(self.clusterFileNames.size, dtype = np.int8)
         else:
-            # allocate helper arrays
+            # Allocate helper arrays
             helpCounter = np.zeros(self.nPoints, dtype = np.bool_)
             clusterFloating = np.zeros(self.nPoints, dtype = np.float32)
 
-            # Get all cluster files in directory
-            self.clusterFileNames = np.array([fileName for fileName in os.listdir(self.directoryName + 'Clusters/') if fileName.endswith('.npy')])
+            # Get all cluster files in directory (sorted deterministically by sample number then cluster ID)
+            raw_files = [fileName for fileName in os.listdir(self.directoryName + 'Clusters/') if fileName.endswith('.npy')]
+            raw_files.sort(key = lambda fn: (int(fn.split('_', 1)[0]), fn[:-4].split('_', 1)[1]))
+            self.clusterFileNames = np.array(raw_files)
             n_clusters = self.clusterFileNames.size
             clusteringNumbers = np.array([np.uint32(fileName.split('_')[0]) for fileName in self.clusterFileNames])
             self._pairs, self._edges = self._initGraph(n_clusters, self.windowSize, clusteringNumbers)
@@ -235,7 +407,7 @@ class FuzzyCat:
 
                 for j in range(i + 1, n_clusters):
                     # Check if the window size has been reached
-                    if self.windowSize is not None and clusteringNumbers[i] + self.windowSize  - 1 < clusteringNumbers[j]: break
+                    if self.windowSize is not None and abs(int(clusteringNumbers[i]) - int(clusteringNumbers[j])) >= self.windowSize: continue
 
                     # Load second cluster
                     cluster_j, dataType_j = self.retrieveCluster(j)
@@ -269,7 +441,7 @@ class FuzzyCat:
         pairs = [] # Might not need to compute this if i and j can be (efficiently) calculated from knowing the index of [i, j]
         for i in range(n):
             for j in range(i + 1, n):
-                if windowSize is not None and clusteringNumbers[i] + windowSize  - 1 < clusteringNumbers[j]: break
+                if windowSize is not None and abs(np.int64(clusteringNumbers[i]) - np.int64(clusteringNumbers[j])) >= windowSize: continue
                 pairs.append([i, j])
         pairs = np.array(pairs, dtype = np.uint32)
         edges = np.zeros(pairs.shape[0], dtype = np.float32)
@@ -563,13 +735,13 @@ class FuzzyCat:
     @njit()
     def _setupHierarchyInformation_njit(ordering, fuzzyClusters, _sampleNumbers, nSamples):
         whichFuzzyCluster = -np.ones(ordering.size, dtype = np.int32)
-        sampleWeights = np.zeros((nSamples, fuzzyClusters.shape[0]), dtype = np.int32)
+        sampleWeights = np.zeros((nSamples, fuzzyClusters.shape[0]), dtype = np.float64)
         sampleNumbers_ordered = _sampleNumbers[ordering]
         for i, clst in enumerate(fuzzyClusters):
             whichFuzzyCluster[ordering[clst[0]:clst[1]]] = i
             for j in range(nSamples):
                 multiplicity = (sampleNumbers_ordered[clst[0]:clst[1]] == j).sum()
-                if multiplicity: sampleWeights[j, i] = 1/multiplicity
+                if multiplicity: sampleWeights[j, i] = 1.0/multiplicity
         return whichFuzzyCluster, sampleWeights
 
     @staticmethod
